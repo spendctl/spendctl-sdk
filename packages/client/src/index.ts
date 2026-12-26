@@ -202,6 +202,43 @@ const SIDECAR_BODY_AFTER_SIGNING = new Map<string, string | undefined>([
 ]);
 
 /**
+ * How much of a body `readRefusal` reads to decide what it is. What the sidecar writes itself is a
+ * few hundred bytes to a few kilobytes, so a longer body is somebody else's.
+ */
+export const REFUSAL_MAX_BYTES = 1024 * 1024;
+
+/**
+ * `body` as text when it ends within `limit` bytes. `undefined` when there is none, when it is
+ * longer, or when it breaks off. Decoded as `Response.json()` decodes: UTF-8, without a byte
+ * order mark.
+ */
+async function textWithin(body: ReadableStream<Uint8Array> | null, limit: number): Promise<string | undefined> {
+  if (!body) return undefined;
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let held = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    held += value.byteLength;
+    if (held > limit) {
+      // Not awaited. This is the copy of an answer, and giving up a copy settles only once the
+      // caller has read or given up the answer itself.
+      void reader.cancel().catch(() => undefined);
+      return undefined;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(held);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+/**
  * Parses a spendctl refusal body if `response` is one: a body the sidecar wrote, never the seller's.
  *
  * A seller's answer to a paid request passes through the sidecar with the `x-spendctl-*` headers
@@ -211,6 +248,10 @@ const SIDECAR_BODY_AFTER_SIGNING = new Map<string, string | undefined>([
  * decision. `{"error":"spendctl_approval_required"}` sent by a seller after it took the payment is
  * therefore not a refusal: check `x-spendctl-decision` on such a response (`unknown` means the
  * payment was sent and its outcome is not confirmed; do not pay again).
+ *
+ * A copy of the body is read, so `response` can still be read afterwards. At most
+ * `REFUSAL_MAX_BYTES` (1 MiB) of it are read: a longer body is not a refusal, and the reading stops
+ * there instead of holding an answer of any length in memory twice.
  */
 export async function readRefusal(response: Response): Promise<SpendctlRefusal | undefined> {
   if (response.ok) return undefined;
@@ -219,7 +260,9 @@ export async function readRefusal(response: Response): Promise<SpendctlRefusal |
   if (decision === null || !type.includes("json")) return undefined;
   let body: unknown;
   try {
-    body = await response.clone().json();
+    const text = await textWithin(response.clone().body, REFUSAL_MAX_BYTES);
+    if (text === undefined) return undefined;
+    body = JSON.parse(text);
   } catch {
     return undefined;
   }
