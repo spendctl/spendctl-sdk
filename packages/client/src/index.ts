@@ -164,6 +164,14 @@ function resolve(options: AgentClientOptions) {
 }
 
 /**
+ * The requests that a signal in use depends on. On Node.js the signal of a `Request` follows the
+ * one its caller gave for only as long as that `Request` exists. `wrapFetch` hands the signal on
+ * and has no further use for the `Request`: once that was garbage collected, the caller's `abort()`
+ * or `AbortSignal.timeout()` reached nothing any more, while a call can wait for minutes.
+ */
+const requestsBehind = new WeakMap<AbortSignal, unknown>();
+
+/**
  * Returns a `fetch` that sends absolute http(s) URLs through the spendctl sidecar.
  * If the seller answers 402, the sidecar applies policy, asks a human if needed,
  * pays, and returns the paid response — or a 402 explaining why it refused.
@@ -172,6 +180,8 @@ export function wrapFetch(options: AgentClientOptions = {}): typeof fetch {
   const cfg = resolve(options);
   const wrapped = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const request = new Request(input, init);
+    // Every runtime gives a request a signal, but a polyfill can leave it out (whatwg-fetch up to 3.6.2).
+    if (request.signal) requestsBehind.set(request.signal, [request, input]);
     const target = request.url;
     if (!/^https?:\/\//i.test(target) || target.startsWith(`${cfg.url}/`)) return cfg.fetch(request);
     const headers = new Headers(request.headers);

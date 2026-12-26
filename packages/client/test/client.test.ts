@@ -4,8 +4,10 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { AdminClient, AgentClient, REFUSAL_MAX_BYTES, readRefusal, wrapFetch } from "@spendctl/client";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const ADMIN = "test-admin-token";
 const AGENT_TOKEN = "test-agent-token";
@@ -286,6 +288,100 @@ describe("wrapFetch", () => {
     expect(calls[0]?.url).toBe(`${base}/`);
     expect(calls[0]?.headers.get("x-spendctl-target")).toBe("https://api.example.com/expensive");
     expect(calls[0]?.headers.get("x-spendctl-approval")).toBe("apr_1");
+  });
+
+  describe("and the signal of its caller", () => {
+    // A sidecar that holds every request, as one does while a human decides, and the number of
+    // requests that are open there. For a target that ends in `/begins` it sends the first bytes.
+    // Every test has its own, so that none finds a connection another one left behind.
+    let holds: Server;
+    let url = "";
+    let open = 0;
+    beforeEach(async () => {
+      open = 0;
+      holds = createServer((req, res) => {
+        open += 1;
+        res.on("close", () => {
+          open -= 1;
+        });
+        req.resume();
+        if (String(req.headers["x-spendctl-target"]).endsWith("/begins")) {
+          res.writeHead(200, { "content-length": "100" });
+          res.write("PART");
+        }
+      });
+      await new Promise<void>((resolve) => holds.listen(0, "127.0.0.1", () => resolve()));
+      url = `http://127.0.0.1:${(holds.address() as AddressInfo).port}`;
+    });
+    afterEach(() => {
+      const closed = new Promise<void>((resolve) => holds.close(() => resolve()));
+      holds.closeAllConnections();
+      return closed;
+    });
+
+    /** What nothing refers to any more is gone afterwards. A call that waits for minutes sees that happen. */
+    async function collectGarbage(): Promise<void> {
+      const { Bun } = globalThis as { Bun?: { gc(force: boolean): void } };
+      if (!Bun) setFlagsFromString("--expose-gc");
+      const collect: () => void = Bun ? () => Bun.gc(true) : runInNewContext("gc");
+      for (let i = 0; i < 5; i += 1) {
+        collect();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    }
+
+    const calls: [string, (pay: typeof fetch, signal: AbortSignal) => Promise<Response>][] = [
+      ["in the options", (pay, signal) => pay("https://api.example.com/held", { signal })],
+      ["in a Request", (pay, signal) => pay(new Request("https://api.example.com/held", { signal }))],
+      ["for the sidecar itself", (pay, signal) => pay(`${url}/_spendctl/agent/budget`, { signal })],
+    ];
+
+    it.each(calls)("ends the call after a garbage collection: a signal %s", async (_which, call) => {
+      const caller = new AbortController();
+      const ended = expect(call(wrapFetch({ url }), caller.signal)).rejects.toThrow("given up");
+      await expect.poll(() => open).toBe(1);
+      await collectGarbage();
+      caller.abort(new Error("given up"));
+      await ended;
+      await expect.poll(() => open).toBe(0);
+    });
+
+    it("ends the call after a garbage collection when the caller's time is over", async () => {
+      const call = wrapFetch({ url })("https://api.example.com/held", { signal: AbortSignal.timeout(500) });
+      const ended = expect(call).rejects.toMatchObject({ name: "TimeoutError" });
+      await collectGarbage();
+      await ended;
+      await expect.poll(() => open).toBe(0);
+    });
+
+    it("ends an answer that is being read after a garbage collection", async () => {
+      const caller = new AbortController();
+      const answer = await wrapFetch({ url })("https://api.example.com/begins", { signal: caller.signal });
+      const reader = (answer.body as ReadableStream<Uint8Array>).getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe("PART");
+      const ended = expect(reader.read()).rejects.toThrow("given up");
+      await collectGarbage();
+      caller.abort(new Error("given up"));
+      await ended;
+      await expect.poll(() => open).toBe(0);
+    });
+
+    it("is not needed: a polyfilled Request can be without one", async () => {
+      vi.stubGlobal(
+        "Request",
+        class extends Request {
+          override get signal() {
+            return null as unknown as AbortSignal;
+          }
+        },
+      );
+      try {
+        const res = await wrapFetch({ url: base, agent: "bot" })("https://api.example.com/free");
+        expect(await res.json()).toMatchObject({ target: "https://api.example.com/free" });
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
   });
 });
 
