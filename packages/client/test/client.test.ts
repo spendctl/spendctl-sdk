@@ -2,6 +2,7 @@
  * Tests run against an in-process fake of the spendctl sidecar's wire protocol
  * (gateway headers, agent API, admin API). No real sidecar, wallet or network.
  */
+import { getEventListeners } from "node:events";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { setFlagsFromString } from "node:v8";
@@ -333,7 +334,15 @@ describe("wrapFetch", () => {
     const calls: [string, (pay: typeof fetch, signal: AbortSignal) => Promise<Response>][] = [
       ["in the options", (pay, signal) => pay("https://api.example.com/held", { signal })],
       ["in a Request", (pay, signal) => pay(new Request("https://api.example.com/held", { signal }))],
+      [
+        "in a Request given as the options",
+        (pay, signal) => pay("https://api.example.com/held", new Request("https://api.example.com/other", { signal })),
+      ],
       ["for the sidecar itself", (pay, signal) => pay(`${url}/_spendctl/agent/budget`, { signal })],
+      [
+        "in a Request for the sidecar itself",
+        (pay, signal) => pay(new Request(`${url}/_spendctl/agent/budget`, { signal })),
+      ],
     ];
 
     it.each(calls)("ends the call after a garbage collection: a signal %s", async (_which, call) => {
@@ -366,6 +375,77 @@ describe("wrapFetch", () => {
       await expect.poll(() => open).toBe(0);
     });
 
+    it("is left out when the options take the one of a Request back", async () => {
+      const caller = new AbortController();
+      const request = new Request("https://api.example.com/free", { signal: caller.signal });
+      let handedOn: AbortSignal | null | undefined;
+      const pay = wrapFetch({
+        url,
+        fetch: async (_input, init) => {
+          handedOn = init?.signal;
+          return new Response("ok");
+        },
+      });
+      await pay(request, { signal: null });
+      caller.abort(new Error("given up"));
+      expect(request.signal.aborted).toBe(true);
+      expect(handedOn?.aborted ?? false).toBe(false);
+    });
+
+    it("is handed on itself, and nothing else listens to it", async () => {
+      const signals: unknown[] = [];
+      const pay = wrapFetch({
+        url,
+        fetch: async (_input, init) => {
+          signals.push(init?.signal);
+          return new Response("ok");
+        },
+      });
+      const { signal } = new AbortController();
+      await pay("https://api.example.com/free", { signal });
+      await pay(`${url}/_spendctl/agent/budget`, { signal });
+      expect(signals[0]).toBe(signal);
+      expect(signals[1]).toBe(signal);
+      expect(getEventListeners(signal, "abort")).toHaveLength(0);
+      const request = new Request("https://api.example.com/free", { signal });
+      await pay(request);
+      expect(signals[2]).toBe(request.signal);
+    });
+
+    it("comes with everything else the options hold", async () => {
+      // What a `Request` holds is not its own property: a copy of the options could lose it.
+      const options = new Request("https://api.example.com/other", {
+        method: "POST",
+        headers: { "x-request-id": "req-42" },
+        body: "hello",
+        signal: new AbortController().signal,
+      });
+      const res = await wrapFetch({ url: base, agent: "bot" })("https://api.example.com/free", options);
+      expect(await res.json()).toMatchObject({ target: "https://api.example.com/free", method: "POST", body: "hello" });
+      expect(seen[0]?.headers["x-request-id"]).toBe("req-42");
+    });
+
+    it("keeps no Request of a call that is over", async () => {
+      // The signal lives on, as one does that a program uses for all its calls.
+      const caller = new AbortController();
+      const call = async (target: string) => {
+        const request = new Request(target, { method: "POST", body: "x", signal: caller.signal });
+        await (await wrapFetch({ url: base, agent: "bot" })(request)).text();
+        return new WeakRef(request);
+      };
+      const requests = [await call("https://api.example.com/free"), await call(`${base}/_spendctl/agent/budget`)];
+      await expect
+        .poll(
+          async () => {
+            await collectGarbage();
+            return requests.filter((request) => request.deref()).length;
+          },
+          { timeout: 10_000 },
+        )
+        .toBe(0);
+      expect(caller.signal.aborted).toBe(false);
+    });
+
     it("is not needed: a polyfilled Request can be without one", async () => {
       vi.stubGlobal(
         "Request",
@@ -376,8 +456,14 @@ describe("wrapFetch", () => {
         },
       );
       try {
-        const res = await wrapFetch({ url: base, agent: "bot" })("https://api.example.com/free");
-        expect(await res.json()).toMatchObject({ target: "https://api.example.com/free" });
+        const pay = wrapFetch({ url: base, agent: "bot" });
+        const headers = { "x-spendctl-token": AGENT_TOKEN };
+        const { signal } = new AbortController();
+        for (const init of [{ headers }, { headers, signal }]) {
+          const res = await pay("https://api.example.com/free", init);
+          expect(await res.json()).toMatchObject({ target: "https://api.example.com/free" });
+          expect((await pay(`${base}/_spendctl/agent/budget`, init)).status).toBe(200);
+        }
       } finally {
         vi.unstubAllGlobals();
       }

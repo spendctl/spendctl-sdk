@@ -164,12 +164,23 @@ function resolve(options: AgentClientOptions) {
 }
 
 /**
- * The requests that a signal in use depends on. On Node.js the signal of a `Request` follows the
- * one its caller gave for only as long as that `Request` exists. `wrapFetch` hands the signal on
- * and has no further use for the `Request`: once that was garbage collected, the caller's `abort()`
- * or `AbortSignal.timeout()` reached nothing any more, while a call can wait for minutes.
+ * The caller's `Request` behind a signal that is in use. On Node.js the signal of a `Request` follows
+ * the one that `Request` was made with for only as long as the `Request` exists, and a caller has no
+ * reason to keep it while the call waits, which can take minutes. Once it was garbage collected, the
+ * caller's `abort()` or `AbortSignal.timeout()` reached nothing any more.
  */
-const requestsBehind = new WeakMap<AbortSignal, unknown>();
+const requestBehind = new WeakMap<AbortSignal, Request>();
+
+/**
+ * `init` without its signal, for a `Request` that is made only to read the call. On Node.js it would
+ * add a listener to the caller's signal that stays there until the next major garbage collection.
+ * Anything but a plain object is left as it is: a copy of it could lose what it inherits.
+ */
+function withoutSignal(init: RequestInit | undefined): RequestInit | undefined {
+  if (!init?.signal || Object.getPrototypeOf(init) !== Object.prototype) return init;
+  const { signal: _signal, ...rest } = init;
+  return rest;
+}
 
 /**
  * Returns a `fetch` that sends absolute http(s) URLs through the spendctl sidecar.
@@ -179,11 +190,16 @@ const requestsBehind = new WeakMap<AbortSignal, unknown>();
 export function wrapFetch(options: AgentClientOptions = {}): typeof fetch {
   const cfg = resolve(options);
   const wrapped = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const request = new Request(input, init);
-    // Every runtime gives a request a signal, but a polyfill can leave it out (whatwg-fetch up to 3.6.2).
-    if (request.signal) requestsBehind.set(request.signal, [request, input]);
+    // What is sent carries the signal the caller gave, itself, and not one that follows it.
+    const giver = init?.signal === undefined ? input : init;
+    const signal = (giver as { signal?: AbortSignal | null }).signal;
+    const request = new Request(input, withoutSignal(init));
+    // On Bun and in Cloudflare Workers a `Request` has the very signal it was made with: nothing to keep.
+    if (signal && signal !== request.signal && giver instanceof Request) requestBehind.set(signal, giver);
     const target = request.url;
-    if (!/^https?:\/\//i.test(target) || target.startsWith(`${cfg.url}/`)) return cfg.fetch(request);
+    if (!/^https?:\/\//i.test(target) || target.startsWith(`${cfg.url}/`)) {
+      return signal ? cfg.fetch(request, { signal }) : cfg.fetch(request);
+    }
     const headers = new Headers(request.headers);
     headers.set("x-spendctl-target", target);
     if (cfg.agent) headers.set("x-spendctl-agent", cfg.agent);
@@ -193,7 +209,7 @@ export function wrapFetch(options: AgentClientOptions = {}): typeof fetch {
       method: request.method,
       headers,
       body: body?.byteLength ? body : undefined,
-      signal: request.signal,
+      signal: signal ?? request.signal,
       redirect: "manual",
     });
   };
