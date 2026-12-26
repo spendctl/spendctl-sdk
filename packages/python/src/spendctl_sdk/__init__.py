@@ -18,6 +18,7 @@ Configuration falls back to the environment: ``SPENDCTL_URL`` (default
 
 from ._core import (
     DEFAULT_URL,
+    REFUSAL_MAX_BYTES,
     AdminClient,
     AgentClient,
     Reason,
@@ -31,6 +32,7 @@ from ._core import (
 
 __all__ = [
     "DEFAULT_URL",
+    "REFUSAL_MAX_BYTES",
     "AdminClient",
     "AgentClient",
     "AsyncSidecarTransport",

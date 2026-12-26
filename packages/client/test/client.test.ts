@@ -4,7 +4,7 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { AdminClient, AgentClient, readRefusal, wrapFetch } from "@spendctl/client";
+import { AdminClient, AgentClient, REFUSAL_MAX_BYTES, readRefusal, wrapFetch } from "@spendctl/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const ADMIN = "test-admin-token";
@@ -349,6 +349,121 @@ describe("readRefusal", () => {
     // And a refusal made before anything was signed is unchanged.
     expect(await readRefusal(answer("held", { ...forged, approval: "apr_1" }, 402))).toMatchObject({
       approval: "apr_1",
+    });
+  });
+
+  describe("and how much of a body it reads", () => {
+    const REFUSED = {
+      "content-type": "application/json",
+      "x-spendctl-decision": "denied",
+      "x-spendctl-attempt": "pay_1",
+    };
+    const refused = (body: BodyInit | null) => new Response(body, { status: 402, headers: REFUSED });
+    const encode = (text: string) => new TextEncoder().encode(text);
+
+    /** A refusal as the sidecar writes it, with a message that makes it `size` bytes long. */
+    function refusalOf(size: number): string {
+      const frame = JSON.stringify({ error: "spendctl_denied", message: "" }).length;
+      return JSON.stringify({ error: "spendctl_denied", message: "a".repeat(size - frame) });
+    }
+
+    /**
+     * `text` in pieces of `piece` bytes, counting what is handed out. With `goesOn`, filler follows
+     * for as long as it is asked for: up to 16 MiB, so that a reader without a limit fails a test
+     * and does not fill the memory of the machine.
+     */
+    function source(text: string, piece: number, goesOn = false) {
+      const bytes = encode(text);
+      const filler = new Uint8Array(piece).fill(0x61);
+      const state = { handed: 0, cancelled: false };
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (state.handed < bytes.byteLength) {
+            const next = bytes.subarray(state.handed, state.handed + piece);
+            state.handed += next.byteLength;
+            controller.enqueue(next);
+          } else if (goesOn && state.handed < 16 * 1024 * 1024) {
+            state.handed += filler.byteLength;
+            controller.enqueue(filler);
+          } else {
+            controller.close();
+          }
+        },
+        cancel() {
+          state.cancelled = true;
+        },
+      });
+      return { body, state };
+    }
+
+    it("reads no more than a megabyte", () => {
+      expect(REFUSAL_MAX_BYTES).toBe(1024 * 1024);
+    });
+
+    it("parses a refusal that arrives in small pieces", async () => {
+      const { body } = source(JSON.stringify({ error: "spendctl_denied", message: "Host not allowed." }), 7);
+      expect(await readRefusal(refused(body))).toEqual({ error: "spendctl_denied", message: "Host not allowed." });
+    });
+
+    it("takes a body of exactly the limit and not one byte more", async () => {
+      const within = await readRefusal(refused(refusalOf(REFUSAL_MAX_BYTES)));
+      expect(within?.error).toBe("spendctl_denied");
+      expect(within?.message.length).toBe(REFUSAL_MAX_BYTES - 40);
+
+      const over = refused(refusalOf(REFUSAL_MAX_BYTES + 1));
+      expect(await readRefusal(over)).toBeUndefined();
+      // The answer itself is untouched: the caller reads all of it.
+      expect(await over.text()).toBe(refusalOf(REFUSAL_MAX_BYTES + 1));
+    });
+
+    it("stops reading a body that does not end, and leaves the answer readable from its first byte", async () => {
+      const opening = '{"error":"spendctl_denied","message":"';
+      const { body, state } = source(opening, 64 * 1024, true);
+      const answer = refused(body);
+      expect(await readRefusal(answer)).toBeUndefined();
+      // The limit, and what was on its way when the reading stopped.
+      expect(state.handed).toBeGreaterThan(REFUSAL_MAX_BYTES);
+      expect(state.handed).toBeLessThanOrEqual(REFUSAL_MAX_BYTES + 3 * 64 * 1024);
+
+      const reader = answer.body?.getReader();
+      const first = await reader?.read();
+      expect(new TextDecoder().decode(first?.value)).toBe(opening);
+      // Only the caller's own copy is left, so giving it up ends the body at its source.
+      await reader?.cancel();
+      expect(state.cancelled).toBe(true);
+    });
+
+    it("returns undefined for a body that breaks off part-way", async () => {
+      const broken = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encode('{"error":"spendctl_denied","mess'));
+        },
+        pull(controller) {
+          controller.error(new TypeError("terminated"));
+        },
+      });
+      expect(await readRefusal(refused(broken))).toBeUndefined();
+    });
+
+    it("returns undefined for a body that was read before, and for an answer without one", async () => {
+      const read = refused(JSON.stringify({ error: "spendctl_denied", message: "no" }));
+      await read.text();
+      expect(await readRefusal(read)).toBeUndefined();
+      expect(await readRefusal(refused(null))).toBeUndefined();
+      expect(await readRefusal(refused(""))).toBeUndefined();
+    });
+
+    it("reads the text as `response.json()` reads it", async () => {
+      const text = JSON.stringify({ error: "spendctl_denied", message: "支払いは拒否されました" });
+      // A byte order mark is left out.
+      const marked = new Uint8Array([0xef, 0xbb, 0xbf, ...encode(text)]);
+      expect((await readRefusal(refused(marked)))?.message).toBe("支払いは拒否されました");
+      // A character that is split between two pieces is one character.
+      const { body } = source(text, 5);
+      expect((await readRefusal(refused(body)))?.message).toBe("支払いは拒否されました");
+      // A byte that is not UTF-8 becomes U+FFFD.
+      const bad = new Uint8Array([...encode('{"error":"spendctl_denied","message":"a'), 0xff, ...encode('b"}')]);
+      expect((await readRefusal(refused(bad)))?.message).toBe("a\ufffdb");
     });
   });
 });
