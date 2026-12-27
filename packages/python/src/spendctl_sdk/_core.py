@@ -217,6 +217,10 @@ class SidecarResponse:
         return self.status
 
 
+# How long a body :func:`read_refusal` takes for a refusal. What the sidecar writes itself is a few
+# hundred bytes to a few kilobytes, so a longer body is somebody else's.
+REFUSAL_MAX_BYTES = 1024 * 1024
+
 # What the sidecar writes itself once a payment was signed, per ``x-spendctl-decision``.
 _SIDECAR_BODY_AFTER_SIGNING: dict[str, str | None] = {
     "reserved": "spendctl_upstream_error",
@@ -239,6 +243,9 @@ def read_refusal(response: Any) -> Refusal | None:
     payment gives ``None``. On such a response read the ``x-spendctl-decision`` header
     (``unknown`` means the payment was sent and its outcome is not confirmed; do not pay
     again).
+
+    A body of more than ``REFUSAL_MAX_BYTES`` (1 MiB) is not a refusal and is not parsed.
+    The response itself is left as it is.
     """
     status = getattr(response, "status_code", None)
     if status is None:
@@ -251,6 +258,13 @@ def read_refusal(response: Any) -> Refusal | None:
     if decision is None or "json" not in content_type:
         return None
     try:
+        # Parsing costs several times the length of a body, so one that is too long to be the
+        # sidecar's is turned down by its length. A response without ``content`` goes on to
+        # ``json()`` as before. A streamed httpx response that was not read raises when asked for
+        # its content: no refusal, as before.
+        content = getattr(response, "content", None)
+        if isinstance(content, (bytes, bytearray)) and len(content) > REFUSAL_MAX_BYTES:
+            return None
         body = response.json()
     except Exception:  # noqa: BLE001 - any parse failure means "not a refusal we understand"
         return None

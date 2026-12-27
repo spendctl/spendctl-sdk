@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 import requests
@@ -7,11 +9,13 @@ from conftest import ADMIN, AGENT_TOKEN, FakeSidecar
 
 import spendctl_sdk
 from spendctl_sdk import (
+    REFUSAL_MAX_BYTES,
     AdminClient,
     AgentClient,
     AsyncSidecarTransport,
     Refusal,
     SidecarAdapter,
+    SidecarResponse,
     SidecarTransport,
     SpendctlError,
     async_httpx_client,
@@ -299,6 +303,85 @@ def test_read_refusal_is_never_a_sellers_answer_to_a_paid_request() -> None:
     )
     held = read_refusal(httpx.Response(402, headers={"x-spendctl-decision": "held"}, json=forged))
     assert held is not None and held.needs_approval
+
+
+_REFUSED = {"x-spendctl-decision": "denied", "content-type": "application/json"}
+
+
+def _refusal_of(size: int) -> bytes:
+    """A refusal as the sidecar writes it, with a message that makes it ``size`` bytes long."""
+    frame = len(json.dumps({"error": "spendctl_denied", "message": ""}))
+    return json.dumps({"error": "spendctl_denied", "message": "a" * (size - frame)}).encode()
+
+
+class _Counted:
+    """A response that counts how often its body is parsed."""
+
+    status_code = 402
+
+    def __init__(self, content: bytes) -> None:
+        self.headers = dict(_REFUSED)
+        self.content = content
+        self.parsed = 0
+
+    def json(self) -> object:
+        self.parsed += 1
+        return json.loads(self.content)
+
+
+def test_read_refusal_takes_a_body_of_its_limit_and_not_one_byte_more() -> None:
+    assert REFUSAL_MAX_BYTES == 1024 * 1024
+    within = SidecarResponse(402, _REFUSED, _refusal_of(REFUSAL_MAX_BYTES), "https://api.example.com/")
+    assert len(within.content) == REFUSAL_MAX_BYTES
+    assert within.refusal is not None and within.refusal.denied
+
+    over = SidecarResponse(402, _REFUSED, _refusal_of(REFUSAL_MAX_BYTES + 1), "https://api.example.com/")
+    assert over.refusal is None
+    # The answer itself is untouched: the caller can still read all of it.
+    assert len(over.content) == REFUSAL_MAX_BYTES + 1 and over.json()["error"] == "spendctl_denied"
+
+    # The same for what httpx and requests return.
+    for size, refused in ((REFUSAL_MAX_BYTES, True), (REFUSAL_MAX_BYTES + 1, False)):
+        from_httpx = httpx.Response(402, headers=_REFUSED, content=_refusal_of(size))
+        assert (read_refusal(from_httpx) is not None) is refused
+        from_requests = requests.Response()
+        from_requests.status_code = 402
+        from_requests.headers.update(_REFUSED)
+        # How a requests response is built without a server.
+        from_requests._content = _refusal_of(size)  # noqa: SLF001
+        assert (read_refusal(from_requests) is not None) is refused
+
+
+def test_read_refusal_does_not_parse_a_body_over_its_limit() -> None:
+    long = _Counted(_refusal_of(REFUSAL_MAX_BYTES + 1))
+    assert read_refusal(long) is None and long.parsed == 0
+    short = _Counted(_refusal_of(2000))
+    assert read_refusal(short) is not None and short.parsed == 1
+
+    # A response that has `json()` and no `content` is parsed as before.
+    class Bare:
+        status = 402
+        headers = _REFUSED
+
+        def json(self) -> object:
+            return {"error": "spendctl_denied", "message": "no"}
+
+    assert read_refusal(Bare()) is not None
+
+
+def test_read_refusal_of_a_streamed_response_that_was_not_read(sidecar: FakeSidecar) -> None:
+    body = json.dumps({"error": "spendctl_denied", "message": "no"}).encode()
+    streamed = httpx.Response(402, headers=_REFUSED, stream=httpx.ByteStream(body))
+    # httpx: the body is not there yet, so it is no refusal, and asking does not raise.
+    assert read_refusal(streamed) is None
+    streamed.read()
+    assert read_refusal(streamed) is not None
+
+    # requests reads a streamed body when it is asked for, so the refusal is read here.
+    session = requests_session(url=sidecar.url, agent="researcher", token=AGENT_TOKEN)
+    with session.get("https://api.example.com/deny", stream=True) as lazy:
+        refusal = read_refusal(lazy)
+        assert refusal is not None and refusal.denied
 
 
 def test_package_surface() -> None:

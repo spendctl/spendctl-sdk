@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Package metadata links point at `github.com/spendctl/spendctl-sdk`. The repository moved from the `miraistudio` organization on 2026-12-10; the old URLs redirect.
+- `read_refusal()` (and `SidecarResponse.refusal`) does not parse a body of more than 1 MiB. To decide whether a response was a refusal it parsed the whole body of every error answer with a JSON content type and an `x-spendctl-decision` header. A seller's error that follows a payment passes through the sidecar exactly like that, so the seller decided how much work that was: parsing a body of 64 MiB allocated 128 to 457 MiB on top of the body itself (CPython 3.12). What the sidecar writes itself is a few kilobytes, so a longer body is not a refusal, and `read_refusal()` now returns `None` for it by its length alone. The response is left as it is, and a body of up to 1 MiB is parsed and returned as before. The limit is exported as `REFUSAL_MAX_BYTES`. This bounds the parsing and not the download: `pay()`, `httpx` and `requests` hold the whole answer in memory before `read_refusal()` sees it, unless you stream the response yourself.
 
 ## 0.2.1
 

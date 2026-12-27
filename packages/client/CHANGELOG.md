@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Package metadata links point at `github.com/spendctl/spendctl-sdk`. The repository moved from the `miraistudio` organization on 2026-12-10; the old URLs redirect.
+- `readRefusal()` reads at most 1 MiB of a body. To decide whether a response was a refusal it read a copy of the whole body, for every error answer with a JSON content type and an `x-spendctl-decision` header. A seller's error that follows a payment passes through the sidecar exactly like that, so the seller decided how much the caller's process held: two to three times the length of the answer (130 to 190 MiB for 64 MiB on Node.js 22.22.3), and an answer that did not end was read for as long as it came. What the sidecar writes itself is a few kilobytes, so a body of more than 1 MiB is not a refusal: `readRefusal()` now returns `undefined` for it and stops reading the copy there. The response itself is untouched and can be read from its first byte, and a body of up to 1 MiB is read and returned as before. The limit is exported as `REFUSAL_MAX_BYTES`.
 
 ## 0.2.1
 
