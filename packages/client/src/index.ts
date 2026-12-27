@@ -167,13 +167,22 @@ function resolve(options: AgentClientOptions) {
  * Returns a `fetch` that sends absolute http(s) URLs through the spendctl sidecar.
  * If the seller answers 402, the sidecar applies policy, asks a human if needed,
  * pays, and returns the paid response — or a 402 explaining why it refused.
+ *
+ * A `signal` ends the call as it does for the runtime's own `fetch`, once the body to send has been read.
+ * On Node.js, give it in the options: one that comes with a `Request` can be lost while the call waits.
  */
 export function wrapFetch(options: AgentClientOptions = {}): typeof fetch {
   const cfg = resolve(options);
   const wrapped = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    // What ends the call is the signal the caller gave, itself. On Node.js the one of `request` is another
+    // that follows it only until `request` is garbage collected, and a call can wait for minutes.
+    let signal = init?.signal;
+    if (signal === undefined) signal = (input as { signal?: AbortSignal | null } | undefined)?.signal;
     const request = new Request(input, init);
     const target = request.url;
-    if (!/^https?:\/\//i.test(target) || target.startsWith(`${cfg.url}/`)) return cfg.fetch(request);
+    if (!/^https?:\/\//i.test(target) || target.startsWith(`${cfg.url}/`)) {
+      return signal && signal !== request.signal ? cfg.fetch(request, { signal }) : cfg.fetch(request);
+    }
     const headers = new Headers(request.headers);
     headers.set("x-spendctl-target", target);
     if (cfg.agent) headers.set("x-spendctl-agent", cfg.agent);
@@ -183,7 +192,7 @@ export function wrapFetch(options: AgentClientOptions = {}): typeof fetch {
       method: request.method,
       headers,
       body: body?.byteLength ? body : undefined,
-      signal: request.signal,
+      signal: signal ?? request.signal,
       redirect: "manual",
     });
   };

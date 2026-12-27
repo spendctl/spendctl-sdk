@@ -4,8 +4,10 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { AdminClient, AgentClient, REFUSAL_MAX_BYTES, readRefusal, wrapFetch } from "@spendctl/client";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const ADMIN = "test-admin-token";
 const AGENT_TOKEN = "test-agent-token";
@@ -286,6 +288,273 @@ describe("wrapFetch", () => {
     expect(calls[0]?.url).toBe(`${base}/`);
     expect(calls[0]?.headers.get("x-spendctl-target")).toBe("https://api.example.com/expensive");
     expect(calls[0]?.headers.get("x-spendctl-approval")).toBe("apr_1");
+  });
+
+  describe("and the signal of its caller", () => {
+    // A sidecar that holds every request, as one does while a human decides, and the number of
+    // requests that are open there. For a target that ends in `/begins` it sends the first bytes.
+    // Every test has its own, so that none finds a connection another one left behind.
+    let holds: Server;
+    let url = "";
+    let open = 0;
+    beforeEach(async () => {
+      open = 0;
+      holds = createServer((req, res) => {
+        open += 1;
+        res.on("close", () => {
+          open -= 1;
+        });
+        req.resume();
+        if (String(req.headers["x-spendctl-target"]).endsWith("/begins")) {
+          res.writeHead(200, { "content-length": "100" });
+          res.write("PART");
+        }
+      });
+      await new Promise<void>((resolve) => holds.listen(0, "127.0.0.1", () => resolve()));
+      url = `http://127.0.0.1:${(holds.address() as AddressInfo).port}`;
+    });
+    afterEach(() => {
+      const closed = new Promise<void>((resolve) => holds.close(() => resolve()));
+      holds.closeAllConnections();
+      return closed;
+    });
+
+    /** What nothing refers to any more is gone afterwards. A call that waits for minutes sees that happen. */
+    async function collectGarbage(): Promise<void> {
+      const { Bun } = globalThis as { Bun?: { gc(force: boolean): void } };
+      if (!Bun) setFlagsFromString("--expose-gc");
+      const collect: () => void = Bun ? () => Bun.gc(true) : runInNewContext("gc");
+      for (let i = 0; i < 5; i += 1) {
+        collect();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    }
+
+    // On Node.js the signal of a `Request` works for as long as that `Request` exists, for the runtime's
+    // own `fetch` too. `keep` is what a caller does that still has it.
+    type Call = (pay: typeof fetch, signal: AbortSignal, keep: (request: Request) => Request) => Promise<Response>;
+    const held = "https://api.example.com/held";
+    const calls: [string, Call][] = [
+      ["in the options", (pay, signal) => pay(held, { signal })],
+      ["in the options of a Request", (pay, signal) => pay(new Request(held), { signal })],
+      ["in a Request", (pay, signal, keep) => pay(keep(new Request(held, { signal })))],
+      [
+        "in a Request with other options",
+        (pay, signal, keep) => pay(keep(new Request(held, { signal })), { headers: { "x-request-id": "req-42" } }),
+      ],
+      [
+        "in a Request given as the options",
+        (pay, signal, keep) => pay(held, keep(new Request("https://api.example.com/other", { signal }))),
+      ],
+      ["for the sidecar itself", (pay, signal) => pay(`${url}/_spendctl/agent/budget`, { signal })],
+      [
+        "with a body for the sidecar itself",
+        (pay, signal) => pay(`${url}/_spendctl/agent/budget`, { method: "POST", body: "hello", signal }),
+      ],
+      [
+        "in a Request for the sidecar itself",
+        (pay, signal, keep) => pay(keep(new Request(`${url}/_spendctl/agent/budget`, { signal }))),
+      ],
+    ];
+
+    it.each(calls)("ends the call after a garbage collection: a signal %s", async (_which, call) => {
+      const caller = new AbortController();
+      const kept: Request[] = [];
+      const keep = (request: Request) => {
+        kept.push(request);
+        return request;
+      };
+      const ended = expect(call(wrapFetch({ url }), caller.signal, keep)).rejects.toThrow("given up");
+      await expect.poll(() => open).toBe(1);
+      await collectGarbage();
+      caller.abort(new Error("given up"));
+      await ended;
+      await expect.poll(() => open).toBe(0);
+      expect(kept.every((request) => request.signal.aborted)).toBe(true);
+    });
+
+    it.each(calls)("sends nothing when the caller has aborted before: a signal %s", async (_which, call) => {
+      const signal = AbortSignal.abort(new Error("given up before"));
+      await expect(call(wrapFetch({ url }), signal, (request) => request)).rejects.toThrow("given up before");
+      expect(open).toBe(0);
+    });
+
+    it("ends the call after a garbage collection when the caller's time is over", async () => {
+      const call = wrapFetch({ url })("https://api.example.com/held", { signal: AbortSignal.timeout(500) });
+      const ended = expect(call).rejects.toMatchObject({ name: "TimeoutError" });
+      await collectGarbage();
+      await ended;
+      await expect.poll(() => open).toBe(0);
+    });
+
+    it("ends an answer that is being read after a garbage collection", async () => {
+      const caller = new AbortController();
+      const answer = await wrapFetch({ url })("https://api.example.com/begins", { signal: caller.signal });
+      const reader = (answer.body as ReadableStream<Uint8Array>).getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe("PART");
+      const ended = expect(reader.read()).rejects.toThrow("given up");
+      await collectGarbage();
+      caller.abort(new Error("given up"));
+      await ended;
+      await expect.poll(() => open).toBe(0);
+    });
+
+    it("is left out when the options take the one of a Request back", async () => {
+      const caller = new AbortController();
+      const request = new Request("https://api.example.com/free", { signal: caller.signal });
+      let handedOn: AbortSignal | null | undefined;
+      const pay = wrapFetch({
+        url,
+        fetch: async (_input, init) => {
+          handedOn = init?.signal;
+          return new Response("ok");
+        },
+      });
+      await pay(request, { signal: null });
+      caller.abort(new Error("given up"));
+      expect(request.signal.aborted).toBe(true);
+      // A `fetch` of the caller's own still gets one to listen to.
+      expect(handedOn).toBeInstanceOf(AbortSignal);
+      expect(handedOn?.aborted).toBe(false);
+    });
+
+    it("is handed on itself", async () => {
+      const signals: unknown[] = [];
+      const pay = wrapFetch({
+        url,
+        fetch: async (input, init) => {
+          signals.push(init?.signal ?? (input as Request).signal);
+          return new Response("ok");
+        },
+      });
+      const { signal } = new AbortController();
+      const request = new Request("https://api.example.com/free", { signal });
+      await pay("https://api.example.com/free", { signal });
+      await pay(`${url}/_spendctl/agent/budget`, { signal });
+      await pay(request);
+      await pay(request, { headers: { "x-request-id": "req-42" } });
+      expect(signals).toHaveLength(4);
+      expect(signals[0]).toBe(signal);
+      expect(signals[1]).toBe(signal);
+      expect(signals[2]).toBe(request.signal);
+      expect(signals[3]).toBe(request.signal);
+    });
+
+    // What is lost on the way is not an error: a POST becomes a GET, which may be another purchase.
+    const target = "https://api.example.com/free";
+    const hello = () => ({
+      method: "POST",
+      headers: { "x-request-id": "req-42" },
+      body: "hello" as BodyInit,
+      signal: new AbortController().signal,
+    });
+    const streamed = () => ({ ...hello(), body: new Blob(["hello"]).stream(), duplex: "half" }) as RequestInit;
+    const hidden = (values: object) =>
+      Object.defineProperties({}, Object.fromEntries(Object.entries(values).map(([key, value]) => [key, { value }])));
+    const whole: [string, () => [RequestInfo, RequestInit?]][] = [
+      ["options", () => [target, hello()]],
+      ["options with a body that streams", () => [target, streamed()]],
+      ["options that nothing lists", () => [target, hidden(hello())]],
+      ["options that are inherited", () => [target, Object.create(hello())]],
+      ["a Request", () => [new Request(target, hello())]],
+      ["a Request with a body that streams", () => [new Request(target, streamed())]],
+      ["a Request given as the options", () => [target, new Request("https://api.example.com/other", hello())]],
+    ];
+
+    it.each(whole)("comes with everything else: %s", async (_which, call) => {
+      const res = await wrapFetch({ url: base, agent: "bot" })(...call());
+      expect(await res.json()).toMatchObject({ target, method: "POST", body: "hello" });
+      expect(seen[0]?.headers["x-request-id"]).toBe("req-42");
+    });
+
+    it("comes with everything else to the sidecar itself", async () => {
+      const arrived: string[] = [];
+      const own = createServer((req, res) => {
+        let body = "";
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          arrived.push(`${req.method} ${req.url} ${req.headers["x-request-id"]} ${body}`);
+          res.end();
+        });
+      });
+      await new Promise<void>((resolve) => own.listen(0, "127.0.0.1", () => resolve()));
+      const sidecar = `http://127.0.0.1:${(own.address() as AddressInfo).port}`;
+      try {
+        const pay = wrapFetch({ url: sidecar });
+        await (await pay(`${sidecar}/_spendctl/x`, hello())).text();
+        await (await pay(new Request(`${sidecar}/_spendctl/x`, hello()))).text();
+        expect(arrived).toEqual(Array(2).fill("POST /_spendctl/x req-42 hello"));
+      } finally {
+        own.closeAllConnections();
+        await new Promise((resolve) => own.close(resolve));
+      }
+    });
+
+    it("keeps no Request of a call that is over", async () => {
+      // On Node.js `fetch` holds on to the signal of a call until the next major garbage collection, as
+      // `signals` does here. What hangs on that signal would stay as long, with the body it holds.
+      const signals: unknown[] = [];
+      const pay = wrapFetch({
+        url: base,
+        agent: "bot",
+        fetch: (input, init) => {
+          signals.push(init?.signal);
+          return fetch(input, init);
+        },
+      });
+      const call = async (target: string) => {
+        const request = new Request(target, { method: "POST", body: "x" });
+        await (await pay(request)).text();
+        return new WeakRef(request);
+      };
+      const requests = [await call("https://api.example.com/free"), await call(`${base}/_spendctl/agent/budget`)];
+      await expect
+        .poll(
+          async () => {
+            await collectGarbage();
+            return requests.filter((request) => request.deref()).length;
+          },
+          { timeout: 10_000 },
+        )
+        .toBe(0);
+      expect(signals).toHaveLength(2);
+    });
+
+    it("leaves it to the runtime to say what is wrong with an address", async () => {
+      const address = undefined as unknown as string;
+      const wrong = (make: () => unknown) =>
+        Promise.resolve()
+          .then(make)
+          .catch((error: Error) => error.message);
+      const said = await wrong(() => new Request(address));
+      expect(said).toEqual(expect.any(String));
+      expect(await wrong(() => wrapFetch({ url: base })(address))).toBe(said);
+    });
+
+    it("is not needed: a polyfilled Request can be without one", async () => {
+      vi.stubGlobal(
+        "Request",
+        class extends Request {
+          override get signal() {
+            return null as unknown as AbortSignal;
+          }
+        },
+      );
+      try {
+        const pay = wrapFetch({ url: base, agent: "bot" });
+        const headers = { "x-spendctl-token": AGENT_TOKEN };
+        const { signal } = new AbortController();
+        for (const init of [{ headers }, { headers, signal }]) {
+          const res = await pay("https://api.example.com/free", init);
+          expect(await res.json()).toMatchObject({ target: "https://api.example.com/free" });
+          expect((await pay(`${base}/_spendctl/agent/budget`, init)).status).toBe(200);
+        }
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
   });
 });
 
